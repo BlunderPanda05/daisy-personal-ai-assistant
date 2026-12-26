@@ -30,6 +30,14 @@ final class DaisyAppDelegate: NSObject, NSApplicationDelegate {
         let duplicates = NSRunningApplication.runningApplications(withBundleIdentifier: bundleID)
             .filter { $0.processIdentifier != currentPID }
         if !duplicates.isEmpty {
+            if CommandLine.arguments.contains("--open-preferences") {
+                DistributedNotificationCenter.default().postNotificationName(
+                    NSNotification.Name("com.vormir.daisy.openPreferences"),
+                    object: nil,
+                    userInfo: nil,
+                    deliverImmediately: true
+                )
+            }
             NSApp.terminate(nil)
             return
         }
@@ -40,6 +48,10 @@ final class DaisyAppDelegate: NSObject, NSApplicationDelegate {
         studyTimerController.setup(store: store)
         guideOverlay.setup()
         menuBarController.setup()
+        GlobalHotkeyManager.shared.onOpenPreferences = { [weak self] in
+            guard let self else { return }
+            self.settingsController.show(store: self.store)
+        }
         GlobalHotkeyManager.shared.register(preset: store.hotkeyPreset)
 
         let tapStarted = killSwitch.start()
@@ -65,9 +77,35 @@ final class DaisyAppDelegate: NSObject, NSApplicationDelegate {
                 await startDormantWakeWord()
             }
 
-            // Open Preferences automatically if API key or any required permission is missing so Live Diagnostics is immediately visible
-            if !store.hasGeminiKey || store.missingRequiredPermissions {
+            // Open Preferences automatically if requested via CLI flag, or if API key / required permission is missing
+            if CommandLine.arguments.contains("--open-preferences") || !store.hasGeminiKey || store.missingRequiredPermissions {
                 settingsController.show(store: store)
+            }
+            if CommandLine.arguments.contains("--prompt-ax") && !store.axPermission.isGranted {
+                _ = AXAutomationManager.requestAccessibilityPrompt()
+                store.refreshPermissions()
+            }
+        }
+
+        DistributedNotificationCenter.default().addObserver(
+            forName: NSNotification.Name("com.vormir.daisy.openPreferences"),
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                self.settingsController.show(store: self.store)
+            }
+        }
+
+        DistributedNotificationCenter.default().addObserver(
+            forName: NSNotification.Name("com.vormir.daisy.requestAccessibility"),
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                self.store.requestAccessibilityPermission()
             }
         }
 
@@ -191,6 +229,12 @@ final class DaisyAppDelegate: NSObject, NSApplicationDelegate {
             }
         }
 
+        audioManager.onBargeInLevel = { [weak self] rms in
+            Task { @MainActor [weak self] in
+                self?.store.handleBargeInLevelSample(rms)
+            }
+        }
+
         audioManager.onPlaybackLevel = { [weak self] rms in
             Task { @MainActor [weak self] in
                 self?.store.handlePlaybackLevelSample(rms)
@@ -203,6 +247,15 @@ final class DaisyAppDelegate: NSObject, NSApplicationDelegate {
                 self.audioManager.setSpeakingGate(false)
                 // Handles BOTH "audio finished playing" and "turn completed with no audio" -> back to White
                 self.store.handlePlaybackFinished()
+            }
+        }
+
+        store.onInterruptSpeaking = { [weak self] in
+            guard let self else { return }
+            self.audioManager.flushOutput(clearCooldown: true)
+            self.coreBridge.sendInterrupt()
+            for chunk in self.audioManager.drainPreRollPCM() {
+                self.coreBridge.sendAudioPCM(chunk)
             }
         }
 

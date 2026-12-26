@@ -253,12 +253,11 @@ def _build_daisy_tools() -> list[types.Tool]:
                     parameters=S(
                         type=T.OBJECT,
                         properties={
-                            "recipient": S(type=T.STRING, description="Contact name or phone number"),
-                            "message": S(type=T.STRING, description="Exact message text to draft or send"),
+                            "recipient": S(type=T.STRING, description="Contact name or phone number (omit only if user hasn't chosen a recipient yet)"),
+                            "message": S(type=T.STRING, description="Exact message text to draft or send (omit if only opening chat first)"),
                             "channel": S(type=T.STRING, description="auto | desktop | web"),
                             "confirmed_send": S(type=T.BOOLEAN, description="MUST be false while drafting; set true only after user confirms sending"),
                         },
-                        required=["recipient", "message"],
                     ),
                 ),
                 types.FunctionDeclaration(
@@ -447,6 +446,7 @@ class _LiveState:
     def reset_turn_flags(self) -> None:
         self.speaking = False
         self.responding = False
+        self.drop_audio_until_next_turn = False
         self.last_audio_out_at = 0.0
         self.sent_audio_since_turn = False
         self.heard_signaled = False
@@ -585,6 +585,21 @@ class GeminiLiveProvider(BrainProvider):
         if not self._accepting_audio or st is None or st.stop_event.is_set():
             return
         st.push(_AUDIO_STREAM_END)
+
+    async def interrupt_speaking(self) -> None:
+        st = self._state
+        if not self._accepting_audio or st is None or st.stop_event.is_set():
+            return
+        st.speaking = False
+        st.responding = False
+        st.drop_audio_until_next_turn = True
+        st.last_audio_out_at = 0.0
+        st.heard_signaled = True
+        st.turn_user_text = ""
+        st.turn_called_workflow = False
+        st.turn_called_any_tool = False
+        print("[daisy_core] User barge-in interrupt -> switched to Listening", file=sys.stderr, flush=True)
+        await self._emit_live(st, {"type": "state", "phase": "listening", "status": None})
 
     async def send_text(self, text: str) -> None:
         st = self._state
@@ -792,18 +807,24 @@ class GeminiLiveProvider(BrainProvider):
                     # Server heard the user -> instant Blue even if the local mic VAD is too deaf
                     it = getattr(sc, "input_transcription", None)
                     if it is not None and getattr(it, "text", None):
+                        st.drop_audio_until_next_turn = False
                         st.turn_user_text += it.text
                         if not st.heard_signaled and not st.responding:
                             st.heard_signaled = True
                             await self._emit_live(st, {"type": "state", "phase": "listening", "status": None})
 
                     if getattr(sc, "interrupted", False):
-                        # Half-duplex design: the mic is closed while Daisy talks, so any 'interrupted' is a false echo.
-                        print("[daisy_core] Ignored server 'interrupted' (half-duplex)", file=sys.stderr, flush=True)
+                        # Only honor server interrupted when not already mid-playback with echo guard
+                        if st.drop_audio_until_next_turn:
+                            continue
+                        print("[daisy_core] Ignored server 'interrupted' (AEC + gated)", file=sys.stderr, flush=True)
                         continue
 
                     model_turn = getattr(sc, "model_turn", None)
                     if model_turn and getattr(model_turn, "parts", None):
+                        if st.drop_audio_until_next_turn:
+                            # Drop trailing audio packets of the interrupted reply
+                            continue
                         for part in model_turn.parts:
                             inline = getattr(part, "inline_data", None)
                             if inline and getattr(inline, "data", None):
@@ -818,6 +839,12 @@ class GeminiLiveProvider(BrainProvider):
                                 await self._emit_live(st, {"type": "audio_out", "data": b64})
 
                     if getattr(sc, "turn_complete", False):
+                        if st.drop_audio_until_next_turn:
+                            st.drop_audio_until_next_turn = False
+                            st.speaking = False
+                            st.responding = False
+                            print("[daisy_core] Discarded tail of interrupted turn; staying Listening", file=sys.stderr, flush=True)
+                            continue
                         await self._finish_turn(st)
 
                 if not got_any:

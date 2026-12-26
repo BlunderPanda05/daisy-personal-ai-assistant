@@ -93,6 +93,7 @@ final class AudioEngineManager: @unchecked Sendable {
     var onMicPCM: (@Sendable (Data) -> Void)?
     var onMicBuffer: (@Sendable (AVAudioPCMBuffer) -> Void)?
     var onMicLevel: (@Sendable (Float) -> Void)?
+    var onBargeInLevel: (@Sendable (Float) -> Void)?
     var onPlaybackLevel: (@Sendable (Float) -> Void)?
     var onPlaybackDrained: (@Sendable () -> Void)?
 
@@ -247,6 +248,8 @@ final class AudioEngineManager: @unchecked Sendable {
         }
 
         let inputNode = captureEngine.inputNode
+        // NOTE: inputNode.setVoiceProcessingEnabled(true) stalls input tap delivery (0 buffers) on MacBook Air M2;
+        // keep native hardware multi-channel tap + software dual-envelope barge-in gate instead.
         let hwFormat = inputNode.outputFormat(forBus: 0)
         guard hwFormat.sampleRate > 0, hwFormat.channelCount > 0 else {
             Self.appendAudioLog("ERROR: Invalid hardware input format: \(hwFormat)")
@@ -356,7 +359,7 @@ final class AudioEngineManager: @unchecked Sendable {
         }
     }
 
-    func flushOutput() {
+    func flushOutput(clearCooldown: Bool = false) {
         lock.withLock {
             playbackEpoch += 1
             scheduledBuffersCount = 0
@@ -365,7 +368,7 @@ final class AudioEngineManager: @unchecked Sendable {
             playbackEndsAt = 0.0
             isSpeakingGateActive = false
             speakingGateSetAt = 0.0
-            speakingCooldownUntil = max(speakingCooldownUntil, CFAbsoluteTimeGetCurrent() + 0.20)
+            speakingCooldownUntil = clearCooldown ? 0.0 : max(speakingCooldownUntil, CFAbsoluteTimeGetCurrent() + 0.20)
         }
         playerNode.stop()
         onPlaybackLevel?(0.0)
@@ -421,12 +424,50 @@ final class AudioEngineManager: @unchecked Sendable {
         }
 
         let rawRms = sqrt(bestSumSq / Float(max(frames, 1)))
-        let gain: Float = chCount > 1 ? 45.0 : 10.0
+        let gain: Float = chCount > 1 ? 14.0 : 10.0
         let normRms = min(1.0, rawRms * gain)
 
         let gated = isHalfDuplexGated
+        let ratio = 16_000.0 / buffer.format.sampleRate
+        let outCap = AVAudioFrameCount(Double(frames) * ratio + 32)
+
+        // Convert once to SFSpeechRecognizer.nativeAudioFormat (1ch 16kHz Int16)
+        if let pcmConv = monoTo16kInt16Converter,
+           let pcmBuf = AVAudioPCMBuffer(pcmFormat: shared16kInt16Format, frameCapacity: outCap) {
+            var err: NSError?
+            var consumed = false
+            pcmConv.convert(to: pcmBuf, error: &err) { _, outStatus in
+                if consumed {
+                    outStatus.pointee = .noDataNow
+                    return nil
+                }
+                consumed = true
+                outStatus.pointee = .haveData
+                return monoBuf
+            }
+            if err == nil && pcmBuf.frameLength > 0 {
+                if !gated {
+                    onMicBuffer?(pcmBuf)
+                }
+                if let int16Ptr = pcmBuf.int16ChannelData?[0] {
+                    let byteCount = Int(pcmBuf.frameLength) * MemoryLayout<Int16>.size
+                    let chunk = Data(bytes: int16Ptr, count: byteCount)
+                    lock.withLock {
+                        preRollChunks.append(chunk)
+                        if preRollChunks.count > 3 {
+                            preRollChunks.removeFirst()
+                        }
+                    }
+                    if !gated {
+                        onMicPCM?(chunk)
+                    }
+                }
+            }
+        }
+
         if gated {
             onMicLevel?(0.0)
+            onBargeInLevel?(normRms)
             return
         }
 
@@ -442,39 +483,6 @@ final class AudioEngineManager: @unchecked Sendable {
         }
         if shouldLog {
             Self.appendAudioLog(String(format: "rawRms=%.5f normRms=%.3f ch=%d%@ sr=%.0f", rawRms, normRms, chCount, channelRmsSummary, buffer.format.sampleRate))
-        }
-
-        let ratio = 16_000.0 / buffer.format.sampleRate
-        let outCap = AVAudioFrameCount(Double(frames) * ratio + 32)
-
-        // Convert once to SFSpeechRecognizer.nativeAudioFormat (1ch 16kHz Int16) & feed both WakeWord + Gemini Live
-        if let pcmConv = monoTo16kInt16Converter,
-           let pcmBuf = AVAudioPCMBuffer(pcmFormat: shared16kInt16Format, frameCapacity: outCap) {
-            var err: NSError?
-            var consumed = false
-            pcmConv.convert(to: pcmBuf, error: &err) { _, outStatus in
-                if consumed {
-                    outStatus.pointee = .noDataNow
-                    return nil
-                }
-                consumed = true
-                outStatus.pointee = .haveData
-                return monoBuf
-            }
-            if err == nil && pcmBuf.frameLength > 0 {
-                onMicBuffer?(pcmBuf)
-                if let int16Ptr = pcmBuf.int16ChannelData?[0] {
-                    let byteCount = Int(pcmBuf.frameLength) * MemoryLayout<Int16>.size
-                    let chunk = Data(bytes: int16Ptr, count: byteCount)
-                    lock.withLock {
-                        preRollChunks.append(chunk)
-                        if preRollChunks.count > 3 {
-                            preRollChunks.removeFirst()
-                        }
-                    }
-                    onMicPCM?(chunk)
-                }
-            }
         }
     }
 

@@ -34,6 +34,8 @@ APP_ALIASES: dict[str, list[str]] = {
     "ক্লড": ["Claude", "Claude Desktop"],
     "chrome": ["Google Chrome", "Chrome"],
     "ক্রোম": ["Google Chrome", "Chrome"],
+    "brave": ["Brave Browser", "Brave"],
+    "ব্রেভ": ["Brave Browser", "Brave"],
     "safari": ["Safari"],
     "সাফারি": ["Safari"],
     "preview": ["Preview"],
@@ -54,6 +56,8 @@ APP_ALIASES: dict[str, list[str]] = {
     "mail": ["Mail"],
     "messages": ["Messages"],
     "whatsapp": ["WhatsApp"],
+    "হোয়াটসঅ্যাপ": ["WhatsApp"],
+    "হোয়াটসঅ্যাপ": ["WhatsApp"],
     "slack": ["Slack"],
     "zoom": ["zoom.us", "Zoom"],
     "discord": ["Discord"],
@@ -143,8 +147,8 @@ def match_fast_command(
     # 2. Open / Launch app (EN + Bengali + Banglish)
     m_open = (
         re.fullmatch(r"(?:open|launch|start|switch\s+to)\s+(.+?)(?:\s+app)?", low)
-        or re.fullmatch(r"(.+?)\s+(?:খোল(?:ো|ুন)?|খুলে\s+দাও|চালু\s+কর(?:ো|ুন)?|khol(?:o)?|chalu\s+kor(?:o)?|open\s+kor(?:o)?)", s, re.I)
-        or re.fullmatch(r"(?:খোল(?:ো|ুন)?|khol(?:o)?|chalu\s+kor(?:o)?)\s+(.+)", s, re.I)
+        or re.fullmatch(r"(.+?)\s+(?:খোল(?:ো|ুন)?|খুলো|খুলে\s+দাও|চালু\s+কর(?:ো|ুন)?|khol(?:o)?|khulo|chalu\s+kor(?:o)?|open\s+kor(?:o|e\s+dao)?)", s, re.I)
+        or re.fullmatch(r"(?:খোল(?:ো|ুন)?|খুলো|khol(?:o)?|chalu\s+kor(?:o)?)\s+(.+)", s, re.I)
     )
     if m_open:
         target = m_open.group(1).strip(" \"'.,")
@@ -171,9 +175,9 @@ def match_fast_command(
         steps = int(m_sc.group(2) or 5)
         dy = steps * 2 if direction == "up" else -(steps * 2)
         return FastIntent(action="scroll", dy=dy, reply_hint=f"Scrolled {direction}.")
-    if re.fullmatch(r"(?:page\s+down|scroll\s+down\s+a\s+page|নিচে\s+স্ক্রল\s+কর(?:ো)?|niche\s+scroll\s+kor(?:o)?|একটু\s+নিচে\s+যাও)", low):
+    if re.fullmatch(r"(?:page\s+down|scroll\s+down\s+a\s+page|নিচে\s+(?:স্ক্রল\s+কর(?:ো|ুন)?|নামাও|নামো|যাও)|স্ক্রল\s+ডাউন|niche\s+(?:scroll\s+kor(?:o)?|namao|jao)|একটু\s+নিচে\s+(?:যাও|নামাও))", low):
         return FastIntent(action="scroll", dy=-14, reply_hint="Scrolled down.")
-    if re.fullmatch(r"(?:page\s+up|scroll\s+up\s+a\s+page|উপরে\s+স্ক্রল\s+কর(?:ো)?|upore\s+scroll\s+kor(?:o)?|একটু\s+উপরে\s+যাও)", low):
+    if re.fullmatch(r"(?:page\s+up|scroll\s+up\s+a\s+page|উপরে\s+(?:স্ক্রল\s+কর(?:ো|ুন)?|ওঠো|উঠো|তোলো|যাও)|স্ক্রল\s+আপ|upore\s+(?:scroll\s+kor(?:o)?|otho|utho|jao)|একটু\s+উপরে\s+(?:যাও|ওঠো))", low):
         return FastIntent(action="scroll", dy=14, reply_hint="Scrolled up.")
 
     # 5. Browser navigation / zoom

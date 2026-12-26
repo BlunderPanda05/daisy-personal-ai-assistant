@@ -134,6 +134,10 @@ class DaisyCoreDaemon:
             if self._session_active:
                 await self.provider.end_user_turn()
 
+        elif cmd == "interrupt":
+            if self._session_active:
+                await self.provider.interrupt_speaking()
+
         elif cmd == "text_in":
             await self.provider.send_text(msg.get("text", ""))
 

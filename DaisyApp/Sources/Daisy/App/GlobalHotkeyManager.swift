@@ -66,11 +66,15 @@ final class GlobalHotkeyManager {
     static let shared = GlobalHotkeyManager()
 
     private var hotKeyRef: EventHotKeyRef?
+    private var prefsHotKeyRef: EventHotKeyRef?
     private var eventHandlerRef: EventHandlerRef?
     private var globalMonitor: Any?
     private var localMonitor: Any?
     private var currentPreset: HotkeyPreset = .optionD
     private var lastTriggerAt: CFAbsoluteTime = 0.0
+    private var lastPrefsTriggerAt: CFAbsoluteTime = 0.0
+
+    var onOpenPreferences: (() -> Void)?
 
     private init() {}
 
@@ -103,15 +107,38 @@ final class GlobalHotkeyManager {
             &hotKeyRef
         )
 
+        // Register Option + Comma (Option + ,) everywhere to open Daisy Preferences immediately
+        let prefsHotKeyID = EventHotKeyID(signature: OSType(0x44414953), id: 2)
+        RegisterEventHotKey(
+            UInt32(kVK_ANSI_Comma),
+            UInt32(optionKey),
+            prefsHotKeyID,
+            target,
+            0,
+            &prefsHotKeyRef
+        )
+
         // Fallback NSEvent monitors so local Daisy windows and permissive global contexts also work cleanly
         globalMonitor = NSEvent.addGlobalMonitorForEvents(matching: .keyDown) { [weak self] event in
             Task { @MainActor [weak self] in
-                guard let self, self.currentPreset.matches(event: event) else { return }
-                self.triggerActivation(source: "NSEvent.global")
+                guard let self else { return }
+                let flags = event.modifierFlags.intersection([.option, .command, .control, .shift])
+                if event.keyCode == UInt16(kVK_ANSI_Comma) && flags == .option {
+                    self.triggerPreferences(source: "NSEvent.global")
+                    return
+                }
+                if self.currentPreset.matches(event: event) {
+                    self.triggerActivation(source: "NSEvent.global")
+                }
             }
         }
         localMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
             guard let self else { return event }
+            let flags = event.modifierFlags.intersection([.option, .command, .control, .shift])
+            if event.keyCode == UInt16(kVK_ANSI_Comma) && flags == .option {
+                self.triggerPreferences(source: "NSEvent.local")
+                return nil
+            }
             if self.currentPreset.matches(event: event) {
                 self.triggerActivation(source: "NSEvent.local")
                 return nil
@@ -140,10 +167,24 @@ final class GlobalHotkeyManager {
         DaisyStore.shared.toggleActivation()
     }
 
+    func triggerPreferences(source: String) {
+        let now = CFAbsoluteTimeGetCurrent()
+        if now - lastPrefsTriggerAt < 0.25 {
+            return
+        }
+        lastPrefsTriggerAt = now
+        Self.appendHotkeyLog("Preferences shortcut (Option+,) triggered via \(source)")
+        onOpenPreferences?()
+    }
+
     func unregister() {
         if let hotKeyRef {
             UnregisterEventHotKey(hotKeyRef)
             self.hotKeyRef = nil
+        }
+        if let prefsHotKeyRef {
+            UnregisterEventHotKey(prefsHotKeyRef)
+            self.prefsHotKeyRef = nil
         }
         if let eventHandlerRef {
             RemoveEventHandler(eventHandlerRef)
@@ -176,10 +217,27 @@ final class GlobalHotkeyManager {
     }
 }
 
-private let daisyHotKeyCallback: EventHandlerUPP = { _, _, _ in
+private let daisyHotKeyCallback: EventHandlerUPP = { _, eventRef, _ in
+    var hkID = EventHotKeyID()
+    if let eventRef {
+        GetEventParameter(
+            eventRef,
+            EventParamName(kEventParamDirectObject),
+            EventParamType(typeEventHotKeyID),
+            nil,
+            MemoryLayout<EventHotKeyID>.size,
+            nil,
+            &hkID
+        )
+    }
+    let id = hkID.id
     DispatchQueue.main.async {
         Task { @MainActor in
-            GlobalHotkeyManager.shared.triggerActivation(source: "Carbon")
+            if id == 2 {
+                GlobalHotkeyManager.shared.triggerPreferences(source: "Carbon")
+            } else {
+                GlobalHotkeyManager.shared.triggerActivation(source: "Carbon")
+            }
         }
     }
     return noErr

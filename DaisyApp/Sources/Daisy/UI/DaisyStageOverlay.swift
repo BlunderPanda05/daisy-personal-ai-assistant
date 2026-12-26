@@ -297,7 +297,10 @@ final class DaisyStageOverlayController {
         escMonitor = NSEvent.addGlobalMonitorForEvents(matching: .keyDown) { event in
             if event.keyCode == 53 {
                 Task { @MainActor in
-                    if !store.isSettingsOpen && store.phase != .idle {
+                    guard !store.isSettingsOpen && store.phase != .idle else { return }
+                    if store.phase == .speaking {
+                        store.triggerBargeInInterrupt()
+                    } else {
                         store.dismissDaisy()
                     }
                 }

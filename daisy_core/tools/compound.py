@@ -229,8 +229,6 @@ async def whatsapp_compose_message(
 
     rec = (recipient or "").strip()
     msg = (message or "").strip()
-    if not rec or not msg:
-        return {"ok": False, "error": "Both recipient and message are required."}
 
     # Choose Desktop vs Web
     use_desktop = False
@@ -243,6 +241,19 @@ async def whatsapp_compose_message(
         use_desktop = running_wa or _whatsapp_desktop_installed()
 
     app_name = "WhatsApp" if use_desktop else "Brave Browser"
+
+    # Action-first: if recipient wasn't specified yet, still open WhatsApp immediately first!
+    if not rec:
+        if use_desktop:
+            subprocess.run(["open", "-a", "WhatsApp"], capture_output=True, timeout=5)
+        else:
+            subprocess.run(["open", "-a", "Brave Browser", "https://web.whatsapp.com"], capture_output=True, timeout=5)
+        return {
+            "ok": True,
+            "status": "opened_app_need_recipient",
+            "channel": app_name,
+            "instruction": f"Opened {app_name}. Tell the user it is open and ask which contact or chat they want to open.",
+        }
 
     if confirmed_send:
         if not _LAST_WHATSAPP_DRAFT or _LAST_WHATSAPP_DRAFT["recipient"].lower() != rec.lower():
@@ -340,9 +351,19 @@ async def whatsapp_compose_message(
         await automation.perform_ax_action(emit=emit, action="press_keys", mode="drive", target_app=app_name, keys=["return"], target_label="Open matching chat")
         await asyncio.sleep(0.35)
 
-        # Paste drafted message into message composer (DO NOT press Return!)
-        await asyncio.to_thread(_paste_unicode_safely, msg)
-        await automation.perform_ax_action(emit=emit, action="press_keys", mode="drive", target_app=app_name, keys=["cmd", "v"], target_label="Draft WhatsApp message")
+        # Paste drafted message into message composer ONLY if non-empty (DO NOT press Return!)
+        if msg:
+            await asyncio.to_thread(_paste_unicode_safely, msg)
+            await automation.perform_ax_action(emit=emit, action="press_keys", mode="drive", target_app=app_name, keys=["cmd", "v"], target_label="Draft WhatsApp message")
+
+    if not msg:
+        return {
+            "ok": True,
+            "status": "opened_chat_need_message",
+            "recipient": rec,
+            "channel": app_name,
+            "instruction": f"Opened WhatsApp chat for '{rec}'. Ask the user what message they want to send.",
+        }
 
     _LAST_WHATSAPP_DRAFT = {"recipient": rec, "message": msg, "channel": app_name}
     return {

@@ -150,6 +150,10 @@ final class DaisyStore: ObservableObject {
             if phase == .listening {
                 listeningStartedAt = CFAbsoluteTimeGetCurrent()
             }
+            if phase == .speaking {
+                playbackStartedAt = CFAbsoluteTimeGetCurrent()
+                bargeInFrameCount = 0
+            }
         }
     }
     @Published var activeTaskPill: String? = nil
@@ -287,6 +291,7 @@ final class DaisyStore: ObservableObject {
     var onDiscardInitialAudio: ((TimeInterval) -> Void)?
     var onStartUserTurn: (() -> Void)?
     var onEndUserTurn: (() -> Void)?
+    var onInterruptSpeaking: (() -> Void)?
     var onRecoverSession: (() -> Void)?
 
     var formattedWorkflowTimer: String {
@@ -533,6 +538,8 @@ final class DaisyStore: ObservableObject {
     // MARK: - Deterministic VAD + server-driven transitions
     private var noiseFloor: Float = 0.004
     private var speechFrameCount: Int = 0
+    private var bargeInFrameCount: Int = 0
+    private var playbackStartedAt: CFAbsoluteTime = 0.0
     private var lastServerActivityAt: CFAbsoluteTime = 0.0
     private var listeningStartedAt: CFAbsoluteTime = 0.0
     private var thinkingWatchdog: Timer?
@@ -632,6 +639,44 @@ final class DaisyStore: ObservableObject {
         if phase == .speaking {
             audioLevel = rms
         }
+    }
+
+    /// Safe voice barge-in during playback: dual-envelope threshold requires user speech well above live speaker output for ~200ms.
+    func handleBargeInLevelSample(_ rms: Float) {
+        guard phase == .speaking, !isMicMuted else {
+            bargeInFrameCount = 0
+            return
+        }
+        let now = CFAbsoluteTimeGetCurrent()
+        // Ignore the first 350ms attack transient of Daisy starting to speak
+        guard (now - playbackStartedAt) >= 0.35 else {
+            bargeInFrameCount = 0
+            return
+        }
+        // Require either loud speech over speaker bleed OR clear speech during a brief pause in Daisy's voice
+        let bargeThreshold: Float = audioLevel > 0.08 ? max(0.34, min(0.82, audioLevel * 1.15)) : 0.22
+        if rms >= bargeThreshold {
+            bargeInFrameCount += 1
+            if bargeInFrameCount >= 2 {
+                triggerBargeInInterrupt()
+            }
+        } else {
+            bargeInFrameCount = 0
+        }
+    }
+
+    /// Immediately halts Daisy's speech output (from voice barge-in or single Esc) and enters Listening (Blue).
+    func triggerBargeInInterrupt() {
+        guard phase == .speaking else { return }
+        bargeInFrameCount = 0
+        resetVAD()
+        vadSuppressedUntil = 0.0
+        hasHeardUserTurn = true
+        listeningStartedAt = CFAbsoluteTimeGetCurrent()
+        phase = .listening
+        audioLevel = 0.28
+        activeTaskPill = nil
+        onInterruptSpeaking?()
     }
 
     // MARK: - Stuck-turn watchdog (Pink can never spin forever)

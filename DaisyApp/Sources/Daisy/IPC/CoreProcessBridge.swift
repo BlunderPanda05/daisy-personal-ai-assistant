@@ -188,6 +188,10 @@ final class CoreProcessBridge {
         sendCommand(["cmd": "end_turn"])
     }
 
+    func sendInterrupt() {
+        sendCommand(["cmd": "interrupt"])
+    }
+
     func sendAudioPCM(_ pcmData: Data) {
         guard process != nil else { return }
         // Stream continuously from Standby AND Listening so Gemini's own VAD sees the whole utterance + trailing silence
