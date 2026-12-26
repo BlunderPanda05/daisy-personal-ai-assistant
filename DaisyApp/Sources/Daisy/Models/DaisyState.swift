@@ -623,7 +623,7 @@ final class DaisyStore: ObservableObject {
     func handlePlaybackFinished() {
         guard phase != .idle else { return }
         resetVAD()
-        suppressVAD(for: 0.45)
+        suppressVAD(for: 0.55)
         bargeInFrameCount = 0
         if pendingVerbalDismiss {
             dismissDaisy()
