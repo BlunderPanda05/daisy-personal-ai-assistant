@@ -623,7 +623,8 @@ final class DaisyStore: ObservableObject {
     func handlePlaybackFinished() {
         guard phase != .idle else { return }
         resetVAD()
-        suppressVAD(for: 0.30)
+        suppressVAD(for: 0.45)
+        bargeInFrameCount = 0
         if pendingVerbalDismiss {
             dismissDaisy()
             return
@@ -641,23 +642,22 @@ final class DaisyStore: ObservableObject {
         }
     }
 
-    /// Safe voice barge-in during playback: dual-envelope threshold requires user speech well above live speaker output for ~200ms.
+    /// Hardware-AEC-backed barge-in: requires 3 consecutive frames (~300ms) well above echo floor after 500ms startup settle.
     func handleBargeInLevelSample(_ rms: Float) {
         guard phase == .speaking, !isMicMuted else {
             bargeInFrameCount = 0
             return
         }
         let now = CFAbsoluteTimeGetCurrent()
-        // Ignore the first 350ms attack transient of Daisy starting to speak
-        guard (now - playbackStartedAt) >= 0.35 else {
+        // Wait 500ms after playback starts so VoiceProcessingIO settles cleanly before watching for barge-in
+        guard (now - playbackStartedAt) >= 0.50 else {
             bargeInFrameCount = 0
             return
         }
-        // Require either loud speech over speaker bleed OR clear speech during a brief pause in Daisy's voice
-        let bargeThreshold: Float = audioLevel > 0.08 ? max(0.34, min(0.82, audioLevel * 1.15)) : 0.22
+        let bargeThreshold: Float = audioLevel > 0.08 ? max(0.32, min(0.78, audioLevel * 1.10)) : 0.26
         if rms >= bargeThreshold {
             bargeInFrameCount += 1
-            if bargeInFrameCount >= 2 {
+            if bargeInFrameCount >= 3 {
                 triggerBargeInInterrupt()
             }
         } else {

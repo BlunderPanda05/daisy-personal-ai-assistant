@@ -254,9 +254,6 @@ final class DaisyAppDelegate: NSObject, NSApplicationDelegate {
             guard let self else { return }
             self.audioManager.flushOutput(clearCooldown: true)
             self.coreBridge.sendInterrupt()
-            for chunk in self.audioManager.drainPreRollPCM() {
-                self.coreBridge.sendAudioPCM(chunk)
-            }
         }
 
         store.onDiscardInitialAudio = { [weak self] seconds in

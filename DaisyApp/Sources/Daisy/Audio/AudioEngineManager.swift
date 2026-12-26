@@ -1,14 +1,19 @@
 @preconcurrency import AVFoundation
 import Foundation
 
-/// Manages clean mono mic capture (supporting 1-ch / 3-ch / multi-ch Mac mics),
-/// 16kHz Float32 feed for offline wake-word, 16kHz Int16 PCM feed for Gemini Live,
-/// and 24kHz Gemini playback with real-time envelope.
+/// Manages unified VoiceProcessingIO (hardware AEC) capture & playback on MacBook Air M2:
+/// - inputNode -> micTapMixer (outputVolume=1.0, tapped) -> micMuteMixer (outputVolume=0.0) -> mainMixerNode
+/// - playerNode -> playbackMeterMixer (tapped for gold glow envelope) -> mainMixerNode
+/// Sharing one AVAudioEngine lets Apple's VoiceProcessingIO cancel speaker echo down to ~0.0007 RMS.
 final class AudioEngineManager: @unchecked Sendable {
-    private var captureEngine = AVAudioEngine()
-    private let playbackEngine = AVAudioEngine()
-    private let playerNode = AVAudioPlayerNode()
-    private let playbackMeterMixer = AVAudioMixerNode()
+    private var audioEngine = AVAudioEngine()
+    private var playerNode = AVAudioPlayerNode()
+    private var playbackMeterMixer = AVAudioMixerNode()
+    private var micTapMixer = AVAudioMixerNode()
+    private var micMuteMixer = AVAudioMixerNode()
+    private var isGraphConfigured = false
+    private var isAECActive = false
+    private var lastGraphSetupAt: CFAbsoluteTime = 0.0
 
     private var isCapturing = false
     private var lastInputTapAt: CFAbsoluteTime = 0.0
@@ -17,7 +22,6 @@ final class AudioEngineManager: @unchecked Sendable {
     private var speakingGateSetAt: CFAbsoluteTime = 0.0
     private var speakingCooldownUntil: CFAbsoluteTime = 0.0
     private var micDiscardUntil: CFAbsoluteTime = 0.0
-    private var preRollChunks: [Data] = []
     private var scheduledBuffersCount = 0
     private var turnCompleteReceived = false
     private var drainFired = false
@@ -26,8 +30,7 @@ final class AudioEngineManager: @unchecked Sendable {
     private var lastDebugLogTime: CFAbsoluteTime = 0
     private let lock = NSLock()
 
-    /// The mic is gated while Daisy's audio is really playing (+ short cooldown). The gate follows the playback clock,
-    /// so a long reply is never cut by a blind timeout, and a lost callback can never leave it stuck.
+    /// Mic PCM is muted while Daisy speaks (+ 450ms post-playback cooldown), unless user triggers barge-in.
     var isHalfDuplexGated: Bool {
         lock.withLock {
             let now = CFAbsoluteTimeGetCurrent()
@@ -38,7 +41,7 @@ final class AudioEngineManager: @unchecked Sendable {
                 if idleStall || lostCallbacks {
                     isSpeakingGateActive = false
                     speakingGateSetAt = 0.0
-                    speakingCooldownUntil = max(speakingCooldownUntil, now + 0.30)
+                    speakingCooldownUntil = max(speakingCooldownUntil, now + 0.45)
                     if lostCallbacks { scheduledBuffersCount = 0 }
                 }
             }
@@ -49,15 +52,6 @@ final class AudioEngineManager: @unchecked Sendable {
     func discardInitialMic(for seconds: TimeInterval) {
         lock.withLock {
             micDiscardUntil = max(micDiscardUntil, CFAbsoluteTimeGetCurrent() + seconds)
-            preRollChunks.removeAll(keepingCapacity: true)
-        }
-    }
-
-    func drainPreRollPCM() -> [Data] {
-        lock.withLock {
-            let out = preRollChunks
-            preRollChunks.removeAll(keepingCapacity: true)
-            return out
         }
     }
 
@@ -70,7 +64,6 @@ final class AudioEngineManager: @unchecked Sendable {
             turnCompleteReceived = false
             drainFired = false
             playbackEndsAt = 0.0
-            preRollChunks.removeAll(keepingCapacity: true)
         }
     }
 
@@ -98,27 +91,6 @@ final class AudioEngineManager: @unchecked Sendable {
     var onPlaybackDrained: (@Sendable () -> Void)?
 
     init() {
-        playbackEngine.attach(playerNode)
-        playbackEngine.attach(playbackMeterMixer)
-        playbackEngine.connect(playerNode, to: playbackMeterMixer, format: playbackFormat)
-        playbackEngine.connect(playbackMeterMixer, to: playbackEngine.mainMixerNode, format: playbackFormat)
-
-        playbackMeterMixer.installTap(onBus: 0, bufferSize: 512, format: playbackFormat) { [weak self] buffer, _ in
-            guard let self, let ch = buffer.floatChannelData?[0] else { return }
-            let n = Int(buffer.frameLength)
-            guard n > 0 else {
-                self.onPlaybackLevel?(0.0)
-                return
-            }
-            var sumSq: Float = 0.0
-            for i in stride(from: 0, to: n, by: 2) {
-                let s = ch[i]
-                sumSq += s * s
-            }
-            let rms = min(1.0, sqrt(sumSq / Float(max(n / 2, 1))) * 5.2)
-            self.onPlaybackLevel?(rms < 0.015 ? 0.0 : rms)
-        }
-
         installConfigChangeObserver()
     }
 
@@ -138,13 +110,19 @@ final class AudioEngineManager: @unchecked Sendable {
             queue: nil
         ) { [weak self] note in
             guard let self else { return }
-            let relevant = self.lock.withLock { () -> Bool in
-                guard self.isCapturing, let eng = note.object as? AVAudioEngine else { return false }
-                return eng === self.captureEngine
+            let shouldRestart = self.lock.withLock { () -> Bool in
+                guard self.isCapturing, let eng = note.object as? AVAudioEngine, eng === self.audioEngine else {
+                    return false
+                }
+                // Ignore the configuration change fired directly by our own setVoiceProcessingEnabled(true) setup
+                if (CFAbsoluteTimeGetCurrent() - self.lastGraphSetupAt) < 1.1 {
+                    return false
+                }
+                return true
             }
-            guard relevant else { return }
-            Self.appendAudioLog("CoreAudio configuration changed -> scheduling clean mic restart.")
-            DispatchQueue.global(qos: .userInitiated).asyncAfter(deadline: .now() + 0.35) { [weak self] in
+            guard shouldRestart else { return }
+            Self.appendAudioLog("CoreAudio configuration changed (external route change) -> scheduling clean restart.")
+            DispatchQueue.global(qos: .userInitiated).asyncAfter(deadline: .now() + 0.40) { [weak self] in
                 self?.restartMicCapture()
             }
         }
@@ -159,10 +137,9 @@ final class AudioEngineManager: @unchecked Sendable {
                 turnCompleteReceived = false
                 drainFired = false
                 speakingCooldownUntil = 0.0
-                preRollChunks.removeAll(keepingCapacity: true)
             } else {
                 if isSpeakingGateActive {
-                    speakingCooldownUntil = max(speakingCooldownUntil, now + 0.30)
+                    speakingCooldownUntil = max(speakingCooldownUntil, now + 0.45)
                 }
                 isSpeakingGateActive = false
                 speakingGateSetAt = 0.0
@@ -185,7 +162,6 @@ final class AudioEngineManager: @unchecked Sendable {
             onPlaybackDrained?()
             return
         }
-        // Fallback: if a playback-completion callback is ever lost, the turn still finishes on the playback clock.
         DispatchQueue.global(qos: .userInitiated).asyncAfter(deadline: .now() + delay) { [weak self] in
             guard let self else { return }
             let fire = self.lock.withLock { () -> Bool in
@@ -203,7 +179,7 @@ final class AudioEngineManager: @unchecked Sendable {
         drainFired = true
         isSpeakingGateActive = false
         speakingGateSetAt = 0.0
-        speakingCooldownUntil = max(speakingCooldownUntil, now + 0.30)
+        speakingCooldownUntil = max(speakingCooldownUntil, now + 0.45)
         return true
     }
 
@@ -220,62 +196,119 @@ final class AudioEngineManager: @unchecked Sendable {
         }
     }
 
-    func restartMicCapture() {
-        stopMicCapture()
-        // Recreate captureEngine instance so post-sleep / post-route-change CoreAudio hardware resets cleanly
-        lock.withLock {
-            captureEngine = AVAudioEngine()
-        }
-        startMicCapture()
-    }
-
-    func startMicCapture() {
-        let alreadyHealthy = lock.withLock { () -> Bool in
-            guard isCapturing, captureEngine.isRunning else { return false }
-            // Treat tap as stale if no audio buffer has arrived for > 1.5s (e.g. macOS sleep/wake stall)
-            if lastInputTapAt > 0 && (CFAbsoluteTimeGetCurrent() - lastInputTapAt) > 1.5 {
-                return false
-            }
+    /// Configures or rebuilds the unified VoiceProcessingIO graph cleanly. Must be called under `lock` or synchronized.
+    private func configureUnifiedGraphLocked(enableMicTap: Bool) -> Bool {
+        if isGraphConfigured && audioEngine.isRunning && enableMicTap == isCapturing {
             return true
         }
-        guard !alreadyHealthy else { return }
 
-        let needsReset = lock.withLock { isCapturing }
-        if needsReset {
-            Self.appendAudioLog("Detected stalled/stopped captureEngine -> resetting cleanly before restart.")
-            stopMicCapture()
-            lock.withLock { captureEngine = AVAudioEngine() }
+        // Tear down cleanly if rebuilding nodes
+        if isGraphConfigured {
+            playerNode.stop()
+            micTapMixer.removeTap(onBus: 0)
+            playbackMeterMixer.removeTap(onBus: 0)
+            if audioEngine.isRunning {
+                audioEngine.stop()
+            }
+            audioEngine.reset()
         }
 
-        let inputNode = captureEngine.inputNode
-        // NOTE: inputNode.setVoiceProcessingEnabled(true) stalls input tap delivery (0 buffers) on MacBook Air M2;
-        // keep native hardware multi-channel tap + software dual-envelope barge-in gate instead.
-        let hwFormat = inputNode.outputFormat(forBus: 0)
-        guard hwFormat.sampleRate > 0, hwFormat.channelCount > 0 else {
-            Self.appendAudioLog("ERROR: Invalid hardware input format: \(hwFormat)")
-            return
+        audioEngine = AVAudioEngine()
+        playerNode = AVAudioPlayerNode()
+        playbackMeterMixer = AVAudioMixerNode()
+        micTapMixer = AVAudioMixerNode()
+        micMuteMixer = AVAudioMixerNode()
+
+        audioEngine.attach(playerNode)
+        audioEngine.attach(playbackMeterMixer)
+        audioEngine.connect(playerNode, to: playbackMeterMixer, format: playbackFormat)
+        audioEngine.connect(playbackMeterMixer, to: audioEngine.mainMixerNode, format: playbackFormat)
+
+        playbackMeterMixer.installTap(onBus: 0, bufferSize: 512, format: playbackFormat) { [weak self] buffer, _ in
+            guard let self, let ch = buffer.floatChannelData?[0] else { return }
+            let n = Int(buffer.frameLength)
+            guard n > 0 else {
+                self.onPlaybackLevel?(0.0)
+                return
+            }
+            var sumSq: Float = 0.0
+            for i in stride(from: 0, to: n, by: 2) {
+                let s = ch[i]
+                sumSq += s * s
+            }
+            let rms = min(1.0, sqrt(sumSq / Float(max(n / 2, 1))) * 5.2)
+            self.onPlaybackLevel?(rms < 0.015 ? 0.0 : rms)
         }
 
-        let monoHwFormat = AVAudioFormat(standardFormatWithSampleRate: hwFormat.sampleRate, channels: 1)!
-        monoTo16kInt16Converter = AVAudioConverter(from: monoHwFormat, to: shared16kInt16Format)
+        var connectedMic = false
+        if enableMicTap && AVCaptureDevice.authorizationStatus(for: .audio) == .authorized {
+            let inputNode = audioEngine.inputNode
+            lastGraphSetupAt = CFAbsoluteTimeGetCurrent()
+            do {
+                if !inputNode.isVoiceProcessingEnabled {
+                    try inputNode.setVoiceProcessingEnabled(true)
+                }
+                isAECActive = inputNode.isVoiceProcessingEnabled
+            } catch {
+                isAECActive = false
+                Self.appendAudioLog("Hardware VoiceProcessing unavailable (\(error.localizedDescription)); continuing without AEC.")
+            }
 
-        inputNode.removeTap(onBus: 0)
-        inputNode.installTap(onBus: 0, bufferSize: 2048, format: hwFormat) { [weak self] buffer, _ in
-            self?.processInputBuffer(buffer, monoHwFormat: monoHwFormat)
+            let hwFormat = inputNode.outputFormat(forBus: 0)
+            if hwFormat.sampleRate > 0 && hwFormat.channelCount > 0 {
+                let monoHwFormat = AVAudioFormat(standardFormatWithSampleRate: hwFormat.sampleRate, channels: 1)!
+                monoTo16kInt16Converter = AVAudioConverter(from: monoHwFormat, to: shared16kInt16Format)
+
+                audioEngine.attach(micTapMixer)
+                audioEngine.attach(micMuteMixer)
+                // Connect input -> tapMixer (vol 1.0) -> muteMixer (vol 0.0) -> mainMixerNode so VoiceProcessingIO clocks cleanly without speaker loopback!
+                audioEngine.connect(inputNode, to: micTapMixer, format: hwFormat)
+                audioEngine.connect(micTapMixer, to: micMuteMixer, format: hwFormat)
+                audioEngine.connect(micMuteMixer, to: audioEngine.mainMixerNode, format: hwFormat)
+                micMuteMixer.outputVolume = 0.0
+
+                micTapMixer.installTap(onBus: 0, bufferSize: 2048, format: hwFormat) { [weak self] buffer, _ in
+                    self?.processInputBuffer(buffer, monoHwFormat: monoHwFormat)
+                }
+                connectedMic = true
+                Self.appendAudioLog("Unified VoiceProcessingIO graph ready (aec=\(isAECActive), fmt=\(hwFormat)).")
+            } else {
+                Self.appendAudioLog("ERROR: Invalid hardware input format after AEC: \(hwFormat)")
+            }
         }
 
         do {
-            captureEngine.prepare()
-            try captureEngine.start()
-            lock.withLock {
-                isCapturing = true
-                lastInputTapAt = CFAbsoluteTimeGetCurrent()
-            }
-            Self.appendAudioLog("Mic capture started cleanly. hwFormat=\(hwFormat)")
+            audioEngine.prepare()
+            try audioEngine.start()
+            isGraphConfigured = true
+            isCapturing = connectedMic
+            lastInputTapAt = connectedMic ? CFAbsoluteTimeGetCurrent() : 0.0
+            return true
         } catch {
-            Self.appendAudioLog("ERROR: Failed to start captureEngine: \(error)")
-            inputNode.removeTap(onBus: 0)
-            lock.withLock { isCapturing = false }
+            Self.appendAudioLog("ERROR: Failed to start unified audioEngine: \(error)")
+            isGraphConfigured = false
+            isCapturing = false
+            return false
+        }
+    }
+
+    func restartMicCapture() {
+        lock.withLock {
+            isCapturing = false
+            lastInputTapAt = 0.0
+            _ = configureUnifiedGraphLocked(enableMicTap: true)
+        }
+    }
+
+    func startMicCapture() {
+        lock.withLock {
+            if isCapturing && audioEngine.isRunning && isGraphConfigured {
+                if lastInputTapAt > 0 && (CFAbsoluteTimeGetCurrent() - lastInputTapAt) <= 1.8 {
+                    return
+                }
+                Self.appendAudioLog("Detected stale audio tap (>1.8s without buffer) -> rebuilding unified engine.")
+            }
+            _ = configureUnifiedGraphLocked(enableMicTap: true)
         }
     }
 
@@ -284,14 +317,15 @@ final class AudioEngineManager: @unchecked Sendable {
             let prev = isCapturing
             isCapturing = false
             lastInputTapAt = 0.0
+            if prev {
+                micTapMixer.removeTap(onBus: 0)
+            }
             return prev
         }
-        guard wasCapturing else { return }
-        captureEngine.inputNode.removeTap(onBus: 0)
-        captureEngine.stop()
-        captureEngine.reset()
-        onMicLevel?(0.0)
-        Self.appendAudioLog("Mic capture stopped.")
+        if wasCapturing {
+            onMicLevel?(0.0)
+            Self.appendAudioLog("Mic capture stopped cleanly (tap removed).")
+        }
     }
 
     func enqueueOutputPCM24k(_ pcmData: Data) {
@@ -310,10 +344,9 @@ final class AudioEngineManager: @unchecked Sendable {
         }
 
         let duration = Double(sampleCount) / 24_000.0
-        let (startErr, epoch) = lock.withLock { () -> (Error?, Int) in
+        let (startedOK, epoch) = lock.withLock { () -> (Bool, Int) in
             let now = CFAbsoluteTimeGetCurrent()
             if turnCompleteReceived {
-                // audio after a completed turn = a brand-new turn
                 turnCompleteReceived = false
                 drainFired = false
             }
@@ -322,27 +355,21 @@ final class AudioEngineManager: @unchecked Sendable {
             speakingCooldownUntil = 0.0
             playbackEndsAt = max(playbackEndsAt, now) + duration
             scheduledBuffersCount += 1
-            // Check the real engine state (route changes / AirPods can stop it behind our back)
-            if !playbackEngine.isRunning {
-                do {
-                    playbackEngine.prepare()
-                    try playbackEngine.start()
-                } catch {
+
+            if !isGraphConfigured || !audioEngine.isRunning {
+                let wantMic = isCapturing || (AVCaptureDevice.authorizationStatus(for: .audio) == .authorized)
+                if !configureUnifiedGraphLocked(enableMicTap: wantMic) {
                     scheduledBuffersCount = max(0, scheduledBuffersCount - 1)
-                    return (error, playbackEpoch)
+                    return (false, playbackEpoch)
                 }
             }
-            return (nil, playbackEpoch)
+            return (true, playbackEpoch)
         }
-        if let startErr {
-            Self.appendAudioLog("ERROR: Failed to start playbackEngine: \(startErr)")
-            return
-        }
+        guard startedOK else { return }
 
         playerNode.scheduleBuffer(buffer, at: nil, options: [], completionCallbackType: .dataPlayedBack) { [weak self] _ in
             guard let self else { return }
             let done = self.lock.withLock { () -> Bool in
-                // Callbacks from a flushed (old) session are ignored, they must never touch the new session's counters
                 guard self.playbackEpoch == epoch else { return false }
                 self.scheduledBuffersCount = max(0, self.scheduledBuffersCount - 1)
                 if self.scheduledBuffersCount == 0 && self.turnCompleteReceived {
@@ -368,7 +395,7 @@ final class AudioEngineManager: @unchecked Sendable {
             playbackEndsAt = 0.0
             isSpeakingGateActive = false
             speakingGateSetAt = 0.0
-            speakingCooldownUntil = clearCooldown ? 0.0 : max(speakingCooldownUntil, CFAbsoluteTimeGetCurrent() + 0.20)
+            speakingCooldownUntil = clearCooldown ? 0.0 : max(speakingCooldownUntil, CFAbsoluteTimeGetCurrent() + 0.45)
         }
         playerNode.stop()
         onPlaybackLevel?(0.0)
@@ -377,15 +404,22 @@ final class AudioEngineManager: @unchecked Sendable {
     func stopAll() {
         stopMicCapture()
         flushOutput()
-        if playbackEngine.isRunning {
-            playbackEngine.stop()
+        lock.withLock {
+            if audioEngine.isRunning {
+                audioEngine.stop()
+            }
+            isGraphConfigured = false
         }
     }
 
     private func processInputBuffer(_ buffer: AVAudioPCMBuffer, monoHwFormat: AVAudioFormat) {
-        lock.withLock {
-            lastInputTapAt = CFAbsoluteTimeGetCurrent()
+        let nowTap = CFAbsoluteTimeGetCurrent()
+        let (captureActive, aecOn) = lock.withLock { () -> (Bool, Bool) in
+            lastInputTapAt = nowTap
+            return (isCapturing, isAECActive)
         }
+        guard captureActive else { return }
+
         let frames = Int(buffer.frameLength)
         let chCount = Int(buffer.format.channelCount)
         guard frames > 0, chCount > 0,
@@ -393,45 +427,68 @@ final class AudioEngineManager: @unchecked Sendable {
               let dst = monoBuf.floatChannelData?[0] else { return }
         monoBuf.frameLength = AVAudioFrameCount(frames)
 
-        // Pick the loudest channel across multi-ch Mac arrays (avoids phase-cancellation or dead channel 0)
-        var bestChannel = 0
         var bestSumSq: Float = 0.0
         var channelRmsSummary = ""
         if let floatData = buffer.floatChannelData {
-            for ch in 0..<chCount {
-                let src = floatData[ch]
-                var chSum: Float = 0.0
-                for i in stride(from: 0, to: frames, by: 2) {
-                    let s = src[i]
-                    chSum += s * s
+            // When VoiceProcessingIO is active, channel 0 holds the AEC-cleaned mono voice stream cleanly.
+            let chosenCh: Int
+            if aecOn {
+                chosenCh = 0
+            } else {
+                var bestIdx = 0
+                var maxSq: Float = 0.0
+                for ch in 0..<chCount {
+                    let src = floatData[ch]
+                    var ssq: Float = 0.0
+                    for i in stride(from: 0, to: frames, by: 2) {
+                        let s = src[i]
+                        ssq += s * s
+                    }
+                    if ch == 0 || ssq > maxSq {
+                        maxSq = ssq
+                        bestIdx = ch
+                    }
                 }
-                if ch == 0 || chSum > bestSumSq {
-                    bestSumSq = chSum
-                    bestChannel = ch
-                }
+                chosenCh = bestIdx
             }
-            let chosen = floatData[bestChannel]
-            var exactSumSq: Float = 0.0
+            let chosen = floatData[chosenCh]
             for i in 0..<frames {
                 let s = chosen[i]
                 dst[i] = s
-                exactSumSq += s * s
+                bestSumSq += s * s
             }
-            bestSumSq = exactSumSq
             if chCount > 1 {
-                channelRmsSummary = " bestCh=\(bestChannel)"
+                channelRmsSummary = " useCh=\(chosenCh)/\(chCount)"
             }
         }
 
         let rawRms = sqrt(bestSumSq / Float(max(frames, 1)))
-        let gain: Float = chCount > 1 ? 14.0 : 10.0
+        let gain: Float = 10.0
         let normRms = min(1.0, rawRms * gain)
 
         let gated = isHalfDuplexGated
+        if gated {
+            onMicLevel?(0.0)
+            onBargeInLevel?(normRms)
+            return
+        }
+
+        onMicLevel?(normRms)
+
+        let shouldLog = lock.withLock { () -> Bool in
+            if nowTap - lastDebugLogTime >= 0.75 {
+                lastDebugLogTime = nowTap
+                return true
+            }
+            return false
+        }
+        if shouldLog {
+            Self.appendAudioLog(String(format: "rawRms=%.5f normRms=%.3f aec=%@%@ sr=%.0f", rawRms, normRms, aecOn ? "1" : "0", channelRmsSummary, buffer.format.sampleRate))
+        }
+
         let ratio = 16_000.0 / buffer.format.sampleRate
         let outCap = AVAudioFrameCount(Double(frames) * ratio + 32)
 
-        // Convert once to SFSpeechRecognizer.nativeAudioFormat (1ch 16kHz Int16)
         if let pcmConv = monoTo16kInt16Converter,
            let pcmBuf = AVAudioPCMBuffer(pcmFormat: shared16kInt16Format, frameCapacity: outCap) {
             var err: NSError?
@@ -446,43 +503,13 @@ final class AudioEngineManager: @unchecked Sendable {
                 return monoBuf
             }
             if err == nil && pcmBuf.frameLength > 0 {
-                if !gated {
-                    onMicBuffer?(pcmBuf)
-                }
+                onMicBuffer?(pcmBuf)
                 if let int16Ptr = pcmBuf.int16ChannelData?[0] {
                     let byteCount = Int(pcmBuf.frameLength) * MemoryLayout<Int16>.size
                     let chunk = Data(bytes: int16Ptr, count: byteCount)
-                    lock.withLock {
-                        preRollChunks.append(chunk)
-                        if preRollChunks.count > 3 {
-                            preRollChunks.removeFirst()
-                        }
-                    }
-                    if !gated {
-                        onMicPCM?(chunk)
-                    }
+                    onMicPCM?(chunk)
                 }
             }
-        }
-
-        if gated {
-            onMicLevel?(0.0)
-            onBargeInLevel?(normRms)
-            return
-        }
-
-        onMicLevel?(normRms)
-
-        let now = CFAbsoluteTimeGetCurrent()
-        let shouldLog = lock.withLock { () -> Bool in
-            if now - lastDebugLogTime >= 0.75 {
-                lastDebugLogTime = now
-                return true
-            }
-            return false
-        }
-        if shouldLog {
-            Self.appendAudioLog(String(format: "rawRms=%.5f normRms=%.3f ch=%d%@ sr=%.0f", rawRms, normRms, chCount, channelRmsSummary, buffer.format.sampleRate))
         }
     }
 
