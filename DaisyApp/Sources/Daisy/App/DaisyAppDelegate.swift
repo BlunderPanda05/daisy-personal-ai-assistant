@@ -151,12 +151,25 @@ final class DaisyAppDelegate: NSObject, NSApplicationDelegate {
 
         wakeWordRecognizer.onWakeWordDetected = { [weak self] in
             guard let self else { return }
-            if self.store.phase == .idle && !self.store.isMicMuted {
-                self.store.summonDaisy(fromWakeWord: true)
+            Task { @MainActor [weak self] in
+                guard let self, self.store.phase == .idle && !self.store.isMicMuted else { return }
+                if self.store.biometricLockEnabled {
+                    let result = await VoiceFaceAuthManager.shared.verifyOnWakeWord()
+                    switch result {
+                    case .unlocked:
+                        self.store.summonDaisy(fromWakeWord: true)
+                    case .declined(let reason):
+                        WakeWordRecognizer.appendWakeLog("Biometric wake-word unlock declined: \(reason)")
+                        await self.startDormantWakeWord()
+                    }
+                } else {
+                    self.store.summonDaisy(fromWakeWord: true)
+                }
             }
         }
 
         audioManager.onMicBuffer = { [weak self] buffer in
+            VoiceFaceAuthManager.shared.recordDormantAudio(buffer)
             self?.wakeWordRecognizer.appendAudioBuffer(buffer)
         }
 

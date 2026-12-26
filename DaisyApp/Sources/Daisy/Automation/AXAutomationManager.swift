@@ -31,6 +31,7 @@ final class AXAutomationManager {
     static var isAccessibilityTrusted: Bool { AXIsProcessTrusted() }
 
     static func requestAccessibilityPrompt() -> Bool {
+        // Use string key equivalent to kAXTrustedCheckOptionPrompt for Swift 6 strict concurrency safety
         let opts = ["AXTrustedCheckOptionPrompt": true] as CFDictionary
         return AXIsProcessTrustedWithOptions(opts)
     }

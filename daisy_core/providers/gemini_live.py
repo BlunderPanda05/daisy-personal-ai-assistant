@@ -17,7 +17,7 @@ from daisy_core.config import DEFAULT_MODEL, DEFAULT_VOICE, build_system_instruc
 from daisy_core.knowledge.indexer import SecondBrainIndex, load_configured_folders
 from daisy_core.memory.store import MemoryStore
 from daisy_core.providers.base import BrainProvider, EventCallback
-from daisy_core.tools import apps, files, knowledge, research, system
+from daisy_core.tools import apps, compound, files, knowledge, research, system
 from daisy_core.tools.safety import ConfirmationGate
 from daisy_core.tools.vision import VisionCoordinator
 from daisy_core.tools.workflows import WorkflowManager
@@ -226,6 +226,42 @@ def _build_daisy_tools() -> list[types.Tool]:
                     ),
                 ),
                 types.FunctionDeclaration(
+                    name="browser_media_control",
+                    description=(
+                        "Control Brave Browser (default) or Chrome for YouTube auto-play, video Loop toggle, and media playback."
+                    ),
+                    parameters=S(
+                        type=T.OBJECT,
+                        properties={
+                            "action": S(
+                                type=T.STRING,
+                                description="play_search | loop_on | loop_off | toggle_loop | play_pause | play | pause | next | previous | seek_forward | seek_backward | mute_tab | unmute_tab",
+                            ),
+                            "query": S(type=T.STRING, description="Song or video name when action is play_search"),
+                            "browser": S(type=T.STRING, description="'Brave Browser' (default) or 'Google Chrome' or 'Safari'"),
+                        },
+                        required=["action"],
+                    ),
+                ),
+                types.FunctionDeclaration(
+                    name="whatsapp_compose_message",
+                    description=(
+                        "Find a WhatsApp contact and draft or send a message (WhatsApp Desktop or Web). "
+                        "ALWAYS call first with confirmed_send=false to draft, read back recipient + message aloud, "
+                        "and ONLY call with confirmed_send=true after explicit user confirmation."
+                    ),
+                    parameters=S(
+                        type=T.OBJECT,
+                        properties={
+                            "recipient": S(type=T.STRING, description="Contact name or phone number"),
+                            "message": S(type=T.STRING, description="Exact message text to draft or send"),
+                            "channel": S(type=T.STRING, description="auto | desktop | web"),
+                            "confirmed_send": S(type=T.BOOLEAN, description="MUST be false while drafting; set true only after user confirms sending"),
+                        },
+                        required=["recipient", "message"],
+                    ),
+                ),
+                types.FunctionDeclaration(
                     name="get_battery_status",
                     description="Check MacBook Air battery percentage and charging status.",
                     parameters=S(type=T.OBJECT, properties={}),
@@ -376,6 +412,8 @@ TOOL_STATUS_LABELS = {
     "run_fast_command": "Running quick action...",
     "create_reminder": "Creating reminder...",
     "play_media": "Controlling media...",
+    "browser_media_control": "Controlling Brave/YouTube...",
+    "whatsapp_compose_message": "Handling WhatsApp draft...",
     "set_volume": "Adjusting volume...",
     "set_brightness": "Adjusting brightness...",
     "toggle_dark_mode": "Updating appearance...",
@@ -858,6 +896,7 @@ class GeminiLiveProvider(BrainProvider):
 
         if responses and not st.stop_event.is_set():
             await session.send_tool_response(function_responses=responses)
+            await self._emit_live(st, {"type": "state", "phase": "thinking", "status": "Continuing..."})
             print(f"[daisy_core] Sent {len(responses)} tool_response(s) back to Live session", file=sys.stderr, flush=True)
 
     async def _execute_tool(self, st: "_LiveState", session: Any, name: str, args: dict[str, Any]) -> dict[str, Any]:
@@ -962,6 +1001,23 @@ class GeminiLiveProvider(BrainProvider):
                 )
             if name == "play_media":
                 return await asyncio.to_thread(apps.play_media, args.get("query_or_action", "play"))
+            if name == "browser_media_control":
+                return await compound.browser_media_control(
+                    action=args.get("action", ""),
+                    query=args.get("query", ""),
+                    browser=args.get("browser", "Brave Browser"),
+                    automation=self._automation,
+                    emit=self._emit,
+                )
+            if name == "whatsapp_compose_message":
+                return await compound.whatsapp_compose_message(
+                    recipient=args.get("recipient", ""),
+                    message=args.get("message", ""),
+                    channel=args.get("channel", "auto"),
+                    confirmed_send=bool(args.get("confirmed_send", False)),
+                    automation=self._automation,
+                    emit=self._emit,
+                )
             if name == "get_battery_status":
                 return await asyncio.to_thread(system.get_battery_status)
             if name == "set_volume":

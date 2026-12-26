@@ -23,6 +23,11 @@ mkdir -p "$APP_BUNDLE/Contents/Resources"
 cp "$BIN_PATH" "$APP_BUNDLE/Contents/MacOS/Daisy"
 chmod +x "$APP_BUNDLE/Contents/MacOS/Daisy"
 
+ICON_SRC="$PKG_DIR/Resources/AppIcon.icns"
+if [[ -f "$ICON_SRC" ]]; then
+    cp "$ICON_SRC" "$APP_BUNDLE/Contents/Resources/AppIcon.icns"
+fi
+
 cat > "$APP_BUNDLE/Contents/Info.plist" << 'PLIST'
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
@@ -40,6 +45,8 @@ cat > "$APP_BUNDLE/Contents/Info.plist" << 'PLIST'
     <string>Daisy</string>
     <key>CFBundleDisplayName</key>
     <string>Daisy</string>
+    <key>CFBundleIconFile</key>
+    <string>AppIcon</string>
     <key>CFBundlePackageType</key>
     <string>APPL</string>
     <key>CFBundleShortVersionString</key>
@@ -54,6 +61,8 @@ cat > "$APP_BUNDLE/Contents/Info.plist" << 'PLIST'
     <true/>
     <key>NSMicrophoneUsageDescription</key>
     <string>Daisy needs microphone access when summoned or when offline 'Hey Daisy' wake word is enabled.</string>
+    <key>NSCameraUsageDescription</key>
+    <string>Daisy uses the webcam strictly in memory for 1 second max only when voice confidence needs face verification.</string>
     <key>NSSpeechRecognitionUsageDescription</key>
     <string>Daisy uses Apple on-device speech recognition strictly offline to detect the 'Hey Daisy' wake word.</string>
     <key>NSScreenCaptureUsageDescription</key>
@@ -79,5 +88,6 @@ else
 fi
 
 codesign -dv --verbose=2 "$APP_BUNDLE" 2>&1 | grep -E "Identifier=|Authority=|CDHash=" || true
+touch "$APP_BUNDLE"
 echo "✔ Packaged: $APP_BUNDLE"
 du -sh "$APP_BUNDLE"

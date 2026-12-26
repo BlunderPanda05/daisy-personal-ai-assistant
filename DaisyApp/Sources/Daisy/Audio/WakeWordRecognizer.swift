@@ -126,13 +126,14 @@ final class WakeWordRecognizer: @unchecked Sendable {
             }
         }
 
+        let logPeak = peak
         speechAppendQueue.async { [weak self, weak req] in
             guard let self, let req else { return }
             let stillValid = self.lock.withLock { self.isActive && self.request === req }
             guard stillValid else { return }
             req.append(copyBuf)
             if count == 1 || count % 150 == 0 {
-                Self.appendWakeLog("Appended \(count) 16kHz mono buffers to SFSpeechRecognizer (peakPCM=\(peak)).")
+                Self.appendWakeLog("Appended \(count) 16kHz mono buffers to SFSpeechRecognizer (peakPCM=\(logPeak)).")
             }
         }
     }

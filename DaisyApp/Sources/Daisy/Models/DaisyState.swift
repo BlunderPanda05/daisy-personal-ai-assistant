@@ -163,6 +163,11 @@ final class DaisyStore: ObservableObject {
     @Published var speechPermission: PermissionState = .notDetermined
     @Published var screenPermission: PermissionState = .notDetermined
     @Published var axPermission: PermissionState = .notDetermined
+    @Published var cameraPermission: PermissionState = .notDetermined
+    @Published var enrolledVoiceCount: Int = 0
+    @Published var enrolledFaceCount: Int = 0
+    @Published var biometricStatusMessage: String? = nil
+    @Published var isEnrollingBiometric: Bool = false
     @Published var hotkeyStatusText: String = "Initializing..."
     @Published var wakeWordStatusText: String = "Off"
     @Published var killSwitchStatusText: String = "Checking..."
@@ -208,6 +213,7 @@ final class DaisyStore: ObservableObject {
     // MARK: - Privacy & Activation
     @Published var isMicMuted: Bool = false
     @Published var isSettingsOpen: Bool = false
+    @AppStorage("daisy.biometricLockEnabled") var biometricLockEnabled: Bool = false
 
     // MARK: - Appearance Customization (Persisted)
     @AppStorage("daisy.flowerDiameter") var flowerSize: Double = 158.0
@@ -374,6 +380,31 @@ final class DaisyStore: ObservableObject {
 
         screenPermission = CGPreflightScreenCaptureAccess() ? .granted : .denied
         axPermission = AXIsProcessTrusted() ? .granted : .denied
+
+        switch AVCaptureDevice.authorizationStatus(for: .video) {
+        case .authorized: cameraPermission = .granted
+        case .denied, .restricted: cameraPermission = .denied
+        case .notDetermined: cameraPermission = .notDetermined
+        @unknown default: cameraPermission = .notDetermined
+        }
+
+        refreshBiometricSummary()
+    }
+
+    func refreshBiometricSummary() {
+        enrolledVoiceCount = VoiceFaceAuthManager.shared.enrolledVoiceCount
+        enrolledFaceCount = VoiceFaceAuthManager.shared.enrolledFaceCount
+    }
+
+    func requestCameraPermission() {
+        if cameraPermission == .denied {
+            openPrivacyPane("Privacy_Camera")
+            return
+        }
+        Task { @MainActor in
+            _ = await VoiceFaceAuthManager.shared.ensureCameraPermission()
+            refreshPermissions()
+        }
     }
 
     func requestAccessibilityPermission() {

@@ -99,6 +99,7 @@ final class SettingsWindowController: NSObject, NSWindowDelegate {
 private enum SettingsTab: String, CaseIterable, Identifiable {
     case appearance = "Flower Stage"
     case voice = "Voice & Hotkey"
+    case security = "Security"
     case api = "Brain & API"
     case secondBrain = "Second Brain"
     case workflows = "Workflows"
@@ -110,6 +111,7 @@ private enum SettingsTab: String, CaseIterable, Identifiable {
         switch self {
         case .appearance: return "sparkles"
         case .voice: return "waveform.circle"
+        case .security: return "shield.lefthalf.filled"
         case .api: return "key.fill"
         case .secondBrain: return "books.vertical"
         case .workflows: return "timer"
@@ -292,6 +294,8 @@ struct DaisySettingsView: View {
                             appearanceSection
                         case .voice:
                             voiceSection
+                        case .security:
+                            securitySection
                         case .api:
                             apiSection
                         case .secondBrain:
@@ -393,6 +397,13 @@ struct DaisySettingsView: View {
                 }
                 .buttonStyle(.bordered)
                 .controlSize(.small)
+
+                Button("Request Accessibility Access") {
+                    store.requestAccessibilityPermission()
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.small)
+                .tint(store.axPermission.isGranted ? .green : DaisyTheme.moltenGold)
             }
 
             HStack(spacing: 12) {
@@ -1027,6 +1038,139 @@ struct DaisySettingsView: View {
                         }
                     }
                 }
+            }
+        }
+    }
+
+    // MARK: - Biometric Security Tab
+    private var securitySection: some View {
+        VStack(alignment: .leading, spacing: 18) {
+            sectionHeader(
+                "Dual Biometric Lock (Voice + 1s Face Fallback)",
+                subtitle: "100% on-device via Accelerate + Vision. Zero photos or audio clips are saved to disk."
+            )
+
+            settingCard {
+                Toggle(isOn: $store.biometricLockEnabled) {
+                    VStack(alignment: .leading, spacing: 3) {
+                        Text("Require Biometric Lock on \"Hey Daisy\"")
+                            .font(DaisyTheme.ui(13.5, weight: .semibold))
+                            .foregroundStyle(DaisyTheme.warmWhite)
+                        Text("Checks your voiceprint first (zero camera). Only opens webcam for <= 1.0s if voice confidence is low.")
+                            .font(DaisyTheme.ui(11.5))
+                            .foregroundStyle(DaisyTheme.warmMuted)
+                    }
+                }
+                .toggleStyle(.switch)
+                .tint(DaisyTheme.moltenGold)
+
+                HStack(spacing: 10) {
+                    permissionBadge(
+                        label: "Camera",
+                        state: store.cameraPermission,
+                        action: { store.requestCameraPermission() }
+                    )
+                    Text("Voiceprint samples: \(store.enrolledVoiceCount)/3")
+                        .font(DaisyTheme.mono(10.5, weight: .medium))
+                        .foregroundStyle(store.enrolledVoiceCount > 0 ? Color.green : DaisyTheme.warmMuted)
+                    Text("Face prints: \(store.enrolledFaceCount)/2")
+                        .font(DaisyTheme.mono(10.5, weight: .medium))
+                        .foregroundStyle(store.enrolledFaceCount > 0 ? Color.green : DaisyTheme.warmMuted)
+                }
+            }
+
+            settingCard {
+                VStack(alignment: .leading, spacing: 10) {
+                    Text("1. ENROLL VOICE (3× \"HEY DAISY\" SAMPLES)")
+                        .font(DaisyTheme.mono(10, weight: .bold))
+                        .foregroundStyle(DaisyTheme.moltenGold)
+
+                    Text("Click below and say \"Hey Daisy\" clearly. Only a compact 32-dim spectral envelope vector is stored.")
+                        .font(DaisyTheme.ui(11.5))
+                        .foregroundStyle(DaisyTheme.warmMuted)
+
+                    HStack(spacing: 10) {
+                        Button(store.isEnrollingBiometric ? "Listening..." : "Record Voice Sample (\(min(3, store.enrolledVoiceCount + 1))/3)") {
+                            guard !store.isEnrollingBiometric else { return }
+                            store.isEnrollingBiometric = true
+                            store.biometricStatusMessage = "Say \"Hey Daisy\" now... (capturing 1.8s)"
+                            store.onEnsureMicRunningForMeter?()
+                            Task { @MainActor in
+                                try? await Task.sleep(for: .milliseconds(1850))
+                                let ok = VoiceFaceAuthManager.shared.enrollCurrentVoiceSample()
+                                store.refreshBiometricSummary()
+                                store.isEnrollingBiometric = false
+                                store.biometricStatusMessage = ok
+                                    ? "Saved voiceprint sample (\(store.enrolledVoiceCount)/3)."
+                                    : "Voice too quiet or mic inactive — check Mic Meter above and retry."
+                            }
+                        }
+                        .buttonStyle(.borderedProminent)
+                        .tint(DaisyTheme.solarAmber)
+                        .disabled(store.isEnrollingBiometric)
+                    }
+                }
+            }
+
+            settingCard {
+                VStack(alignment: .leading, spacing: 10) {
+                    Text("2. ENROLL FACE (VISION FEATURE PRINT FALLBACK)")
+                        .font(DaisyTheme.mono(10, weight: .bold))
+                        .foregroundStyle(DaisyTheme.moltenGold)
+
+                    Text("Captures 1–2 quick webcam snapshots in RAM, converts them to VNFeaturePrintObservation vectors, and shuts the camera off immediately.")
+                        .font(DaisyTheme.ui(11.5))
+                        .foregroundStyle(DaisyTheme.warmMuted)
+
+                    HStack(spacing: 10) {
+                        Button("Enroll Face Snapshots") {
+                            guard !store.isEnrollingBiometric else { return }
+                            store.isEnrollingBiometric = true
+                            store.biometricStatusMessage = "Opening webcam briefly to capture face feature prints..."
+                            Task { @MainActor in
+                                let (_, msg) = await VoiceFaceAuthManager.shared.enrollFaceSnapshots(targetCount: 2)
+                                store.refreshPermissions()
+                                store.isEnrollingBiometric = false
+                                store.biometricStatusMessage = msg
+                            }
+                        }
+                        .buttonStyle(.borderedProminent)
+                        .tint(DaisyTheme.moltenGold)
+                        .disabled(store.isEnrollingBiometric)
+
+                        Button("Test Unlock Check") {
+                            guard !store.isEnrollingBiometric else { return }
+                            store.isEnrollingBiometric = true
+                            store.biometricStatusMessage = "Running two-stage verification..."
+                            Task { @MainActor in
+                                let res = await VoiceFaceAuthManager.shared.verifyOnWakeWord()
+                                store.isEnrollingBiometric = false
+                                switch res {
+                                case .unlocked(let method, let score):
+                                    store.biometricStatusMessage = String(format: "Unlocked via %@ (score=%.3f).", method, score)
+                                case .declined(let reason):
+                                    store.biometricStatusMessage = "Declined: \(reason)"
+                                }
+                            }
+                        }
+                        .buttonStyle(.bordered)
+                        .disabled(store.isEnrollingBiometric)
+
+                        Button("Clear Enrollments") {
+                            VoiceFaceAuthManager.shared.clearEnrollments()
+                            store.refreshBiometricSummary()
+                            store.biometricStatusMessage = "Cleared all stored voice & face feature prints."
+                        }
+                        .buttonStyle(.bordered)
+                        .tint(.red)
+                    }
+                }
+            }
+
+            if let msg = store.biometricStatusMessage {
+                Text(msg)
+                    .font(DaisyTheme.ui(12, weight: .medium))
+                    .foregroundStyle(msg.contains("Declined") || msg.contains("denied") || msg.contains("quiet") ? Color.orange : DaisyTheme.moltenGold)
             }
         }
     }
