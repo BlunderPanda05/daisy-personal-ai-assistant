@@ -1,0 +1,29 @@
+# Build & bundle artifacts
+.venv/
+Daisy.app/
+DaisyApp/.build/
+DaisyApp/.swiftpm/
+
+# Python caches & logs
+__pycache__/
+*.py[cod]
+*$py.class
+*.log
+
+# Local databases, runtime state & credentials
+*.db
+*.db-wal
+*.db-shm
+*.sqlite*
+.env
+.env.*
+credentials*
+*.key
+*.pem
+*.p12
+
+# macOS clutter & temporary captures
+.DS_Store
+.AppleDouble
+.LSOverride
+/tmp/
